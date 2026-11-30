@@ -1,7 +1,7 @@
 // Cache the shell and the catalogue; never cache API replies.
-const SHELL = 'posefit-shell-v7';
+const SHELL = 'posefit-shell-v9';
 const FILES = [
-  '.', 'index.html', 'style.css?v7', 'app.js?v7', 'manifest.webmanifest',
+  '.', 'index.html', 'style.css?v9', 'app.js?v9', 'manifest.webmanifest',
   'data/poses.json', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
 

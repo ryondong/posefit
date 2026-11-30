@@ -180,20 +180,48 @@ async function fromURL(link) {
 }
 
 // ---------- prompt ----------
+// The camera is the part models drift on: they copy the photo's own 3/4 stance and only
+// borrow the limbs. So the angle is stated first, spelled out, and named against image 1.
+const VIEW = {
+  front: 'straight on, square to the lens: shoulders level and parallel to the frame, hips level, nose to the camera, chest flat — no torso twist at all',
+  'three-quarter': 'three-quarter turn, torso roughly 45 degrees away from the lens',
+  side: 'full profile, body 90 degrees to the lens, one side only',
+  high: 'camera above head height looking down about 30 degrees',
+  low: 'camera at knee height looking up about 30 degrees',
+};
+const viewOf = angle => {
+  const en = (angle?.en || '').toLowerCase();
+  if (/front/.test(en)) return VIEW.front;
+  if (/three-quarter|diagonal/.test(en)) return VIEW['three-quarter'];
+  if (/side|profile/.test(en)) return VIEW.side;
+  if (/above|high/.test(en)) return VIEW.high;
+  if (/below|low/.test(en)) return VIEW.low;
+  return en || 'as drawn in image 2';
+};
+
 function buildPrompt(it, ai) {
   const angle = it.angles[ai];
   const depth = state.kind === 'depth';
   const two = /2人|双人/.test(it.line) || /two|duo|couple/i.test(it.lineEn || '');
+  // Catalogue references are framed either head-to-toe or waist-up; say which, or the model
+  // invents legs under a cropped guide.
+  const waist = /upper/i.test(angle.full || '');
   const lines = [
-    `Pose transfer. Image 1 is the subject photo: keep the same person — identical face, hair, skin tone and build. Image 2 is a ${depth ? 'depth map' : 'pose sketch'} of the target pose.`,
-    `Pose: ${it.en} (${it.lineEn}${angle.en ? ', ' + angle.en : ''})${two ? ' — two people: match how many and where they sit' : ''}.`,
+    `Pose transfer. Image 1 supplies only the person — identical face, hair, skin tone, build. Everything spatial (pose, camera, framing) comes from image 2, a ${depth ? 'depth map' : 'pose sketch'} of the exact result wanted.`,
+    `CAMERA — this is fixed by image 2: ${viewOf(angle)}. If image 1 was shot from a different angle, move the camera to this one; the finished photo must read as ${
+      /front/.test(viewOf(angle)) ? 'a straight front-on shot' : 'the same view as image 2'}.`,
+    `POSE: ${it.en} (${it.lineEn})${two ? ' — two people: match how many and where they sit' : ''}. Copy image 2's silhouette exactly: limb angles, weight on which foot or hand, where each joint ends, head tilt.`,
     depth
-      ? 'Use the depth map for near/far order and which limb covers which. Give the final image natural colour and lighting.'
-      : 'Use the sketch for posture, weight and where the limbs land. Leave the guide lines out.',
+      ? 'Read the depth map as near/far order: the brightest limb is closest to the lens and overlaps what is behind it. Give the result natural colour and lighting.'
+      : 'Read the sketch as posture and where the limbs land; leave the guide lines out.',
     state.outfitSelect === 'free'
       ? 'Dress the subject in a plain, close-fitting outfit that keeps the pose readable.'
-      : "Keep the outfit in image 1 exactly as it is.",
-    'Match the camera angle of the reference. Full body in frame, sharp, one clean result.',
+      : 'Keep the outfit in image 1 exactly as it is.',
+    'Crop exactly like image 2 — same distance, same amount of the body, head the same size in frame.',
+    waist
+      ? 'Image 2 stops at the waist: stop there too, do not add legs.'
+      : 'Image 2 is head to toe: the whole body fits, nothing cropped, sharp, one clean photo.',
+    'Both hands do exactly what image 2 shows — same fingers, same height, same spacing.',
   ];
   const extra = $('#extra').value.trim();
   if (extra) lines.push(`Extra: ${extra}`);
@@ -369,7 +397,7 @@ async function run() {
       for (const plan of PLANS) {
         const proto = settings.proto === 'gemini' ? 'gemini' : plan.proto || settings.proto;
         if (plan.proto && plan.proto === settings.proto) continue;   // same shape, rung below covers it
-        status(`Aligning the photo to the pose… ${model} at ${plan.max}px (try ${failures.length + 1})`);
+        status(`Aligning the photo to ${it.no} · ${angLabel(it.angles[state.sel.ai])} — ${model} at ${plan.max}px (try ${failures.length + 1})`);
         const abort = new AbortController();
         const timer = setTimeout(() => abort.abort(), TIMEOUT_MS);
         try {

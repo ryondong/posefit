@@ -10,6 +10,9 @@ using an image-editing model the user supplies.
   CORS headers the host lacks and caps the size sent to the model.
 - Model: BYOK, key kept in `localStorage`. Defaults to nano-gpt (`nano-banana-2.1`) with the build key
   baked into `app.js`; OpenAI, Gemini and a custom OpenAI-compatible relay are selectable in Settings.
+- The prompt leads with the camera: the chosen angle is spelled out (square-on, 45°, profile,
+  above, below), and the guide image — not the phone photo — owns pose, camera and crop. Waist-up
+  references stay waist-up instead of growing invented legs.
 - Prompt follows the site's own grammar: posture from the sketch, near/far order from the depth map,
   the photo's outfit kept unless told otherwise.
 

@@ -12,6 +12,18 @@ const PRESETS = {
   custom: { base: '', model: '', proto: 'edits', lock: false },
 };
 
+const CAT_EN = {
+  '站姿':'Standing','坐姿':'Sitting','躺卧':'Lying','跪立':'Kneeling','跪立·趴姿':'Kneeling / prone',
+  '蹲姿':'Squatting','前倾':'Leaning forward','后仰':'Leaning back','侧位':'Side','侧坐·鸭子坐':'Side-sit / W-sit',
+  '可爱':'Cute','后入位':'From behind','坐位':'Seated','坐位贴身':'Seated close','对面坐位':'Seated facing',
+  '正面位':'Frontal','背面坐位':'Seated, from behind','立位':'Upright','立位贴身':'Upright close',
+  '贴身':'Close contact','贴脸':'Face to face','扭身':'Torso twist','挤胸·乳沟':'Cleavage','性感·大胆':'Sexy / bold',
+  '特殊':'Special','骑乘位':'Riding',
+};
+const ANG_EN = { '正面':'Front', '斜侧':'¾ view', '侧面':'Side', '俯拍':'High', '仰拍':'Low' };
+const catLabel = c => (typeof c === 'string' ? CAT_EN[c] || c : c?.en || '');
+const angLabel = a => (typeof a === 'string' ? ANG_EN[a] || a : ANG_EN[a?.zh] || a?.en || '');
+
 const state = { kind: 'depth', cat: '', q: '', shown: 48, sel: null, angles: [], photo: null, busy: false };
 let data = null;
 let settings = null;
@@ -55,13 +67,13 @@ function items() {
   return (data[state.kind] || []).filter(it => {
     if (state.cat && it.cat !== state.cat) return false;
     if (!q) return true;
-    return [it.no, it.zh, it.en, it.cat, it.line, it.lineEn].join(' ').toLowerCase().includes(q);
+    return [it.no, it.zh, it.en, it.cat, catLabel(it.cat), it.line, it.lineEn].join(' ').toLowerCase().includes(q);
   });
 }
 
 function renderCats() {
   const box = $('#cats');
-  const cats = [...new Set((data[state.kind] || []).map(it => it.cat).filter(Boolean))].sort();
+  const cats = [...new Set((data[state.kind] || []).map(it => it.cat).filter(Boolean))].sort((a, b) => catLabel(a).localeCompare(catLabel(b)));
   box.innerHTML = '';
   const mk = (label, value) => {
     const b = document.createElement('button');
@@ -71,7 +83,7 @@ function renderCats() {
     box.append(b);
   };
   mk('All', '');
-  cats.forEach(c => mk(c, c));
+  cats.forEach(c => mk(catLabel(c), c));
 }
 
 function renderGrid() {
@@ -88,7 +100,7 @@ function renderGrid() {
     img.loading = 'lazy'; img.decoding = 'async'; img.referrerPolicy = 'no-referrer';
     img.src = thumbURL(it, ai); img.alt = `${it.no} ${it.en}`;
     const no = document.createElement('span'); no.className = 'no'; no.textContent = it.no;
-    const ang = document.createElement('span'); ang.className = 'ang'; ang.textContent = it.angles[ai].zh;
+    const ang = document.createElement('span'); ang.className = 'ang'; ang.textContent = angLabel(it.angles[ai]);
     const cap = document.createElement('span'); cap.className = 'cap'; cap.textContent = it.en;
     card.append(img, no, ang, cap);
     grid.append(card);
@@ -112,7 +124,7 @@ function renderAngleBar(it, ai) {
   it.angles.forEach((a, i) => {
     const b = document.createElement('button');
     b.className = 'sm' + (i === ai ? ' on' : '');
-    b.textContent = a.zh;
+    b.textContent = angLabel(a);
     b.onclick = () => { state.sel.ai = i; renderGrid(); renderAngleBar(it, i); };
     bar.append(b);
   });
@@ -379,4 +391,4 @@ wire();
 state.outfitSelect = $('#outfit').value;
 $('#outfit').onchange = () => { state.outfitSelect = $('#outfit').value; };
 loadCatalogue().catch(e => status('Could not load the pose catalogue: ' + e.message, 'err'));
-if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js'));
+if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }));

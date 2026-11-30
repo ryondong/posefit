@@ -1,12 +1,12 @@
 // Cache the shell and the catalogue; never cache API replies.
-const SHELL = 'posefit-shell-v1';
+const SHELL = 'posefit-shell-v6';
 const FILES = [
-  '.', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
+  '.', 'index.html', 'style.css?v6', 'app.js?v6', 'manifest.webmanifest',
   'data/poses.json', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
 
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(SHELL).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
+  event.waitUntil(caches.open(SHELL).then(c => c.addAll(FILES.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', event => {
@@ -26,8 +26,6 @@ self.addEventListener('fetch', event => {
     event.respondWith(fetch(request).catch(() => caches.match(request)));
     return;
   }
-  if (url.hostname !== self.location.hostname) return;
-
   // image proxies: cache after first use
   if (url.hostname === 'images.weserv.nl') {
     event.respondWith(caches.open('posefit-img').then(async cache => {
@@ -39,6 +37,7 @@ self.addEventListener('fetch', event => {
     }));
     return;
   }
+  if (url.hostname !== self.location.hostname) return;
 
   event.respondWith(
     caches.match(request).then(hit => hit || fetch(request).then(reply => {

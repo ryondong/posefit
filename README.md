@@ -24,7 +24,16 @@ using an image-editing model the user supplies.
 
     python -m http.server 8899     # http://127.0.0.1:8899/
 
-Service worker caches the shell; bump `SHELL` in `sw.js` when shipping shell changes.
+Service worker caches the shell; bump `SHELL` in `sw.js` and the `?vN` query on `style.css` /
+`app.js` in `index.html` (and in `SHELL`'s file list) when shipping shell changes — otherwise phones
+keep the cached copy.
+
+## Deploy
+
+Live at <https://posefit.pages.dev> (Cloudflare Pages project `posefit`):
+
+    npx wrangler pages deploy . --project-name posefit
+
 
 ## Credits
 

@@ -142,15 +142,32 @@ function setPhoto(blob) {
   updateRun();
 }
 
-async function shrink(blob, max = 1280, quality = 0.85) {
-  const bmp = await createImageBitmap(blob);
-  const scale = Math.min(1, max / Math.max(bmp.width, bmp.height));
-  const w = Math.round(bmp.width * scale), h = Math.round(bmp.height * scale);
+// Every image that leaves the app is a plain 8-bit JPEG on white: no alpha, no odd
+// mime, no oversized pixel count. Those three are what providers answer 400 for.
+async function normalise(blob, max, quality) {
+  let bmp;
+  try { bmp = await createImageBitmap(blob); }
+  catch {
+    const img = new Image();
+    img.src = URL.createObjectURL(blob);
+    await img.decode();
+    bmp = img;
+  }
+  const w0 = bmp.width || bmp.naturalWidth, h0 = bmp.height || bmp.naturalHeight;
+  if (!w0 || !h0) throw new Error('That file could not be read as an image.');
+  const scale = Math.min(1, max / Math.max(w0, h0));
+  const w = Math.max(1, Math.round(w0 * scale)), h = Math.max(1, Math.round(h0 * scale));
   const canvas = new OffscreenCanvas(w, h);
-  canvas.getContext('2d').drawImage(bmp, 0, 0, w, h);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(bmp, 0, 0, w, h);
   bmp.close?.();
-  return canvas.convertToBlob({ type: 'image/jpeg', quality });
+  const out = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+  return new File([out], 'ref.jpg', { type: 'image/jpeg' });
 }
+
+const shrink = (blob, max = 1280, quality = 0.88) => normalise(blob, max, quality);
 
 async function fromURL(link) {
   status('Fetching the image link…');
@@ -199,36 +216,37 @@ function b64(blob) {
   });
 }
 
-async function callEdits(base, model, prompt, images) {
+async function callEdits(base, model, prompt, images, plan, signal) {
   const form = new FormData();
   form.set('model', model);
-  form.set('prompt', prompt.slice(0, 3800));
+  form.set('prompt', prompt.slice(0, plan.short ? 1200 : 3800));
   form.set('n', '1');
-  if (/^gpt-image|dall-e/i.test(model)) form.set('size', '1024x1536');
-  images.forEach((img, i) => form.append('image[]', img, `ref-${i + 1}.jpg`));
+  if (!plan.nosize && /^gpt-image|dall-e/i.test(model)) form.set('size', '1024x1536');
+  images.forEach((img, i) => form.append(plan.field, img, `ref-${i + 1}.jpg`));
   const reply = await fetch(apiBase(base, 'edits') + '/images/edits', {
-    method: 'POST', headers: { Authorization: 'Bearer ' + settings.key }, body: form,
+    method: 'POST', headers: { Authorization: 'Bearer ' + settings.key }, body: form, signal,
   });
   return readImage(reply);
 }
 
-async function callJSON(base, model, prompt, images) {
+async function callJSON(base, model, prompt, images, plan, signal) {
   const urls = await Promise.all(images.map(async img => 'data:image/jpeg;base64,' + await b64(img)));
   const reply = await fetch(apiBase(base, 'json') + '/images/generations', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + settings.key, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, prompt, n: 1, response_format: 'b64_json', image: urls }),
+    body: JSON.stringify({ model, prompt: prompt.slice(0, plan.short ? 1200 : 3800), n: 1, response_format: 'b64_json', image: urls }), signal,
   });
   return readImage(reply);
 }
 
-async function callGemini(base, model, prompt, images) {
-  const parts = [{ text: prompt }];
+async function callGemini(base, model, prompt, images, plan, signal) {
+  const short = prompt.slice(0, plan.short ? 1200 : 3800);
+  const parts = [{ text: short }];
   for (const img of images) parts.push({ inline_data: { mime_type: 'image/jpeg', data: await b64(img) } });
   const reply = await fetch(apiBase(base, 'gemini') + '/models/' + encodeURIComponent(model) + ':generateContent', {
     method: 'POST',
     headers: { 'x-goog-api-key': settings.key, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'] } }),
+    body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'] } }), signal,
   });
   const body = await reply.json().catch(() => null);
   if (!reply.ok) throw apiError(reply, body);
@@ -238,17 +256,37 @@ async function callGemini(base, model, prompt, images) {
   return new Blob([Uint8Array.from(atob(found.data), c => c.charCodeAt(0))], { type: found.mimeType || 'image/png' });
 }
 
+function fromB64(data, type) {
+  const clean = String(data).replace(/^data:[^;]+;base64,/, '');
+  return new Blob([Uint8Array.from(atob(clean), c => c.charCodeAt(0))], { type: type || 'image/png' });
+}
+
+// Relays differ: b64 under data[0].b64_json, data[0].url, images[0], a bare {url}, or the
+// bytes themselves. Try every shape before declaring failure.
 async function readImage(reply) {
-  const body = await reply.json().catch(() => null);
-  if (!reply.ok) throw apiError(reply, body);
-  const first = body?.data?.[0];
-  if (first?.b64_json) return new Blob([Uint8Array.from(atob(first.b64_json), c => c.charCodeAt(0))], { type: 'image/png' });
-  if (first?.url) {
-    const got = await fetch(first.url);
+  const type = reply.headers.get('content-type') || '';
+  if (!reply.ok) {
+    if (type.startsWith('image/')) return reply.blob();
+    const body = await reply.json().catch(() => null);
+    throw apiError(reply, body);
+  }
+  if (type.startsWith('image/')) return reply.blob();
+  const text = await reply.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch {
+    if (/^[A-Za-z0-9+/=\s]{512,}$/.test(text)) return fromB64(text);
+  }
+  const first = body?.data?.[0] || body?.images?.[0] || body?.image || body?.output?.[0] || body?.result;
+  const b64raw = typeof first === 'string' ? first : first?.b64_json || first?.base64 || first?.data || first?.image_base64;
+  if (b64raw) return fromB64(b64raw, first?.mime_type || first?.content_type);
+  const link = typeof first === 'string' && /^https?:/.test(first) ? first : first?.url || body?.url || body?.data?.[0]?.url;
+  if (link) {
+    const got = await fetch(link);
     if (!got.ok) throw new Error('The result link could not be downloaded.');
     return got.blob();
   }
-  throw new Error('The provider returned no image.');
+  const said = body?.error?.message || body?.message || body?.detail;
+  throw new Error('The provider returned no image.' + (said ? ' ' + String(said).slice(0, 200) : ''));
 }
 
 const REASONS = {
@@ -260,9 +298,11 @@ const REASONS = {
   429: 'Rate limit or out of credit.',
 };
 function apiError(reply, body) {
-  const detail = (body?.error?.message || body?.message || reply.statusText || '').toString();
+  const detail = (body?.error?.message || body?.message || body?.detail || reply.statusText || '').toString();
   const clean = settings.key ? detail.split(settings.key).join('***') : detail;
-  return new Error((REASONS[reply.status] || `Request failed (HTTP ${reply.status}).`) + (clean ? '\n' + clean.slice(0, 300) : ''));
+  const error = new Error((REASONS[reply.status] || `Request failed (HTTP ${reply.status}).`) + (clean ? '\n' + clean.slice(0, 300) : ''));
+  error.status = reply.status;
+  return error;
 }
 
 // ---------- run ----------
@@ -277,26 +317,102 @@ function updateRun() {
   $('#run').disabled = !(state.photo && state.sel) || state.busy;
 }
 
+// Attempt ladder: the same request, progressively cheaper and in more shapes. A refusal
+// about size or format is answered by the next rung, not by the user.
+const PLANS = [
+  { max: 1280, q: 0.90, field: 'image[]', proto: null },
+  { max: 960, q: 0.82, field: 'image', proto: null },
+  { max: 900, q: 0.76, field: 'image', proto: null, short: true, nosize: true },
+  { max: 768, q: 0.72, field: 'image', proto: 'json', short: true, nosize: true },
+];
+// Default relays may have one model out of action; a 400/404 walks this list.
+const MODEL_CHAIN = ['nano-banana-2.1', 'nano-banana', 'gemini-2.5-flash-image'];
+const TIMEOUT_MS = 150000;
+
+const classOf = error => {
+  const status = error && error.status;
+  if (!status) return 'network';
+  if (status === 401 || status === 403) return 'auth';
+  if (status === 429) return 'credit';
+  return 'format';       // 400, 404, 413, 415, 422, 5xx
+};
+
+const HINTS = {
+  auth: 'The key or its permission is the problem — Settings → Test.',
+  credit: 'Out of credit or rate limited — top up or wait a minute.',
+  network: 'Nothing reached the provider — check the connection, then retry.',
+  format: 'Every size and shape was refused: try the Line art tab, or pick another provider in Settings.',
+};
+
 async function run() {
   const it = (data[state.kind] || []).find(x => x.id === state.sel.id);
   if (!it || !state.photo) return;
   state.busy = true; updateRun();
-  status('Aligning the photo to the pose… this takes 20–60 s');
+  const failures = [];
+  let last = null;
   try {
-    const pose = await fetch(fullURL(it, state.sel.ai)).then(r => {
+    status('Fetching the pose reference…');
+    const poseRaw = await fetch(fullURL(it, state.sel.ai)).then(r => {
       if (!r.ok) throw new Error('The pose reference image did not load (' + r.status + ').');
       return r.blob();
     });
-    const photo = await shrink(state.photo.blob);
     const prompt = buildPrompt(it, state.sel.ai);
-    const calls = { edits: callEdits, json: callJSON, gemini: callGemini };
-    const result = await calls[settings.proto](settings.base, settings.model, prompt, [photo, pose]);
-    showResult(result);
-    status('Done.', 'ok');
+    const models = settings.prov === 'nanogpt' && !MODEL_CHAIN.includes(settings.model)
+      ? [settings.model, ...MODEL_CHAIN]
+      : settings.prov === 'nanogpt'
+        ? [settings.model, ...MODEL_CHAIN.filter(m => m !== settings.model)]
+        : [settings.model];
+
+    let netDown = 0;
+    outer:
+    for (const model of models) {
+      for (const plan of PLANS) {
+        const proto = settings.proto === 'gemini' ? 'gemini' : plan.proto || settings.proto;
+        if (plan.proto && plan.proto === settings.proto) continue;   // same shape, rung below covers it
+        status(`Aligning the photo to the pose… ${model} at ${plan.max}px (try ${failures.length + 1})`);
+        const abort = new AbortController();
+        const timer = setTimeout(() => abort.abort(), TIMEOUT_MS);
+        try {
+          const photo = await normalise(state.photo.blob, plan.max, plan.q);
+          const pose = await normalise(poseRaw, plan.max, plan.q);
+          const calls = { edits: callEdits, json: callJSON, gemini: callGemini };
+          const result = await calls[proto](settings.base, model, prompt, [photo, pose], plan, abort.signal);
+          showResult(result);
+          status(proto === settings.proto && model === settings.model
+            ? 'Done.'
+            : `Done — fell back to ${model} (${proto}, ${plan.max}px).`, 'ok');
+          return;
+        } catch (error) {
+          last = error;
+          const kind = classOf(error);
+          const reason = kind === 'network' && error.name === 'AbortError'
+            ? `no answer in ${TIMEOUT_MS / 1000}s`
+            : (error.message || String(error)).split('\n')[0];
+          failures.push(`${model}@${plan.max}px/${proto}: ${reason}`);
+          if (kind === 'auth' || kind === 'credit') return finish(error);
+          if (kind === 'network' && ++netDown > 1) break outer;   // sizes will not fix a dead connection
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }
+    finish(last);
   } catch (error) {
-    status(error.message || String(error), 'err');
+    failures.push((error.message || String(error)).split('\n')[0]);
+    finish(error);
   } finally {
     state.busy = false; updateRun();
+  }
+
+  function finish(error) {
+    const kind = classOf(error || {});
+    const detail = (error?.message || 'No attempt succeeded.').split('\n').slice(-1)[0];
+    status(
+      `${failures.length} attempt(s) refused. ${HINTS[kind]}` +
+      (detail && detail !== HINTS[kind] ? '\n' + detail : '') +
+      '\n' + failures.slice(-3).join('\n'),
+      'err'
+    );
   }
 }
 

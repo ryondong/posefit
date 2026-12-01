@@ -6,7 +6,8 @@ const LS = 'posefit.settings.v1';
 const $ = s => document.querySelector(s);
 
 const PRESETS = {
-  free: { base: 'https://kulkas2pintu-qwen-edit-image.hf.space', model: 'pose_still', proto: 'space', lock: true },
+  free: { base: 'https://kulkas2pintu-qwen-edit-image.hf.space', model: 'pose_still', proto: 'space', lock: true,
+    label: 'Qwen-Image-Edit pose (public Space)' },
   nanogpt: { base: 'https://nano-gpt.com/api/v1', model: 'nano-banana-2.1', proto: 'edits', lock: false },
   openai: { base: 'https://api.openai.com/v1', model: 'gpt-image-1', proto: 'edits', lock: true },
   gemini: { base: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash-image', proto: 'gemini', lock: true },
@@ -33,19 +34,24 @@ let settings = null;
 function loadSettings() {
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem(LS) || '{}'); } catch { saved = {}; }
+  const prov = PRESETS[saved.prov] ? saved.prov : 'free';
+  const preset = PRESETS[prov];
+  const locked = preset.lock;                 // free/nanogpt/gemini/openai: name and URL are the preset's
   settings = {
-    prov: saved.prov || 'free',
-    key: saved.key ?? BUILTIN_KEY,
-    base: saved.base || PRESETS[saved.prov || 'free'].base,
-    model: saved.model || PRESETS[saved.prov || 'free'].model,
-    proto: saved.proto || PRESETS[saved.prov || 'free'].proto,
+    prov,
+    key: (saved.key ?? BUILTIN_KEY).trim(),
+    base: locked ? preset.base : saved.base || preset.base,
+    model: locked ? preset.model : saved.model || preset.model,
+    proto: locked ? preset.proto : saved.proto || preset.proto,
   };
+  // heal a store written before the preset was locked, so the stale values stop coming back
+  if (locked && (saved.model !== settings.model || saved.proto !== settings.proto || saved.base !== settings.base)) saveSettings();
 }
 function saveSettings() { localStorage.setItem(LS, JSON.stringify(settings)); }
 function syncProvUI() {
   const preset = PRESETS[$('#prov').value];
   $('#base').value = preset.lock ? preset.base : settings.base || '';
-  $('#model').value = preset.lock ? preset.model : settings.model || '';
+  $('#model').value = preset.lock ? (preset.label || preset.model) : settings.model || '';
   $('#base').disabled = preset.lock;
   $('#proto').value = preset.proto;
   $('#proto').disabled = preset.prov !== 'custom';
@@ -249,7 +255,6 @@ function b64(blob) {
 // The Space takes the person photo and the pose reference as two separate inputs and
 // returns one image; no key, no account. Public GPUs are shared, so this path is queued
 // and quota-limited — it is the default, and any key in Settings outranks it.
-const SPACE_RUN = '/3'.length ? 1 : 1;   // dependency index of the pose_still handler
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function spaceUpload(base, blob) {
@@ -307,7 +312,7 @@ async function callSpace(base, model, prompt, images, plan, signal) {
     body: JSON.stringify({
       // image, pose_ref, prompt, seed, randomise, guidance, steps, identity_strength, size, fix hands, lock face
       data: [a, b, prompt.slice(0, 1200), 0, true, 1.0, plan.steps || 8, 85, plan.max, true, true],
-      fn_index: Number(model === 'pose_still' ? 1 : 0),
+      fn_index: 1,                        // /pose_still. The Space's fn_index 0 is the 13-input 'edit' route.
       session_hash: session,
       trigger_id: null,
       event_data: null,
@@ -321,7 +326,15 @@ async function callSpace(base, model, prompt, images, plan, signal) {
   return got.blob();
 }
 
+function keyCheck(key) {
+  // A header value outside printable ASCII throws inside fetch itself and reads as a connection fault.
+  if (key && !/^[ -~]+$/.test(key)) {
+    throw Object.assign(new Error('The API key holds characters that are not plain text — clear the field and paste it again.'), { status: 401 });
+  }
+}
+
 async function callEdits(base, model, prompt, images, plan, signal) {
+  keyCheck(settings.key);
   const form = new FormData();
   form.set('model', model);
   form.set('prompt', prompt.slice(0, plan.short ? 1200 : 3800));
@@ -492,7 +505,8 @@ async function run() {
       // a rung that only repeats the configured shape is covered by the rung below
       if (plan.proto && plan.proto === settings.proto && settings.proto !== 'space') continue;
       const free = proto === 'space';
-      status(`${free ? 'Free model · queued' : 'Aligning'} — ${it.no} · ${angLabel(it.angles[state.sel.ai])} · ${model} ${plan.max}px (try ${failures.length + 1})`);
+      const who = free ? 'Free public model' : `Paid key · ${model}`;
+      status(`${who} — ${it.no} · ${angLabel(it.angles[state.sel.ai])} · ${plan.max}px (try ${failures.length + 1})`);
       const abort = new AbortController();
       const timer = setTimeout(() => abort.abort(), TIMEOUT_MS);
       try {
@@ -501,9 +515,9 @@ async function run() {
         const calls = { space: callSpace, edits: callEdits, json: callJSON, gemini: callGemini };
         const result = await calls[proto](base, model, prompt, [photo, pose], plan, abort.signal);
         showResult(result);
-        status(proto === settings.proto && model === settings.model
-          ? 'Done.'
-          : `Done — finished on ${model} (${proto}, ${plan.max}px) after the free model could not.`, 'ok');
+        status(free
+          ? 'Done — free public model, no key spent.'
+          : `Done — PAID KEY used (${model}, ${plan.max}px)${settings.proto === 'space' ? ' because the free model could not' : ''}.`, 'ok');
         return;
       } catch (error) {
         last = error;

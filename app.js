@@ -632,7 +632,8 @@ function wire() {
   };
 
   let installEvent = null;
-  addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvent = e; $('#install').hidden = false; });
+  const installed = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvent = e; if (!installed) $('#install').hidden = false; });
   $('#install').onclick = async () => { installEvent?.prompt(); await installEvent?.userChoice; $('#install').hidden = true; };
 }
 

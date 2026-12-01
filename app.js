@@ -40,6 +40,7 @@ function loadSettings() {
   settings = {
     prov,
     key: (saved.key ?? BUILTIN_KEY).trim(),
+    hft: (saved.hft || '').trim(),
     base: locked ? preset.base : saved.base || preset.base,
     model: locked ? preset.model : saved.model || preset.model,
     proto: locked ? preset.proto : saved.proto || preset.proto,
@@ -55,6 +56,36 @@ function syncProvUI() {
   $('#base').disabled = preset.lock;
   $('#proto').value = preset.proto;
   $('#proto').disabled = preset.prov !== 'custom';
+}
+
+// ---------- free GPU budget ----------
+// Measured on this Space: 114 s of GPU for a 1024 px, 8 step job. Cost scales with pixels and
+// steps. Hugging Face gives 2 min/day with no account and 5 min/day with a free token, so the
+// budget is spent against the larger figure only once a token is present.
+const QK = 'posefit.quota.v1';
+const FREE_CAP = () => (settings.hft ? 300 : 120);
+const today = () => new Date().toISOString().slice(0, 10);
+function quota() {
+  let q = {};
+  try { q = JSON.parse(localStorage.getItem(QK) || '{}'); } catch { q = {}; }
+  if (q.date !== today()) q = { date: today(), spent: 0 };
+  return q;
+}
+function spent(seconds) {
+  const q = quota();
+  q.spent = Math.round((q.spent + seconds) * 10) / 10;
+  localStorage.setItem(QK, JSON.stringify(q));
+  drawQuota();
+}
+const costOf = plan => Math.round(114 * (plan.max / 1024) * ((plan.steps || 8) / 8) * 10) / 10;
+function drawQuota() {
+  const q = quota();
+  const left = Math.max(0, FREE_CAP() - q.spent);
+  const runs = Math.floor(left / costOf(SPACE_PLANS[0]));
+  $('#quota').textContent = settings.hft
+    ? `Free GPU today: ${Math.round(left)} s left of ${FREE_CAP()} s — about ${runs} run(s).`
+    : `Free GPU today: ${Math.round(left)} s left of ${FREE_CAP()} s — about ${runs} run(s). A free Hugging Face token raises this to 5 min.`;
+  $('#quota').className = 'quota ' + (runs ? '' : 'quota out');
 }
 
 // ---------- catalogue ----------
@@ -257,10 +288,15 @@ function b64(blob) {
 // and quota-limited — it is the default, and any key in Settings outranks it.
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+const hfAuth = () => (settings.hft ? { Authorization: 'Bearer ' + settings.hft } : {});
+
 async function spaceUpload(base, blob) {
   const body = new FormData();
   body.append('files', blob, 'ref.jpg');
-  const reply = await fetch(base + '/gradio_api/upload', { method: 'POST', body });
+  if (settings.hft && !/^[ -~]+$/.test(settings.hft)) {
+    throw Object.assign(new Error('The Hugging Face token holds characters that are not plain text — paste it again.'), { status: 401, free: true });
+  }
+  const reply = await fetch(base + '/gradio_api/upload', { method: 'POST', body, headers: hfAuth() });
   if (!reply.ok) throw Object.assign(new Error('Upload to the public model failed (' + reply.status + ').'), { status: reply.status });
   const [path] = await reply.json();
   return { path, url: null, orig_name: 'ref.jpg', mime_type: 'image/jpeg', size: blob.size, meta: { _type: 'gradio.FileData' } };
@@ -268,7 +304,7 @@ async function spaceUpload(base, blob) {
 
 // Streams the queue until the run settles; returns the output file path.
 async function spaceWait(base, session, signal) {
-  const reply = await fetch(base + '/gradio_api/queue/data?session_hash=' + session, { signal });
+  const reply = await fetch(base + '/gradio_api/queue/data?session_hash=' + session, { signal, headers: hfAuth() });
   if (!reply.ok || !reply.body) throw new Error('Lost the connection to the public model (' + reply.status + ').');
   const reader = reply.body.pipeThrough(new TextDecoderStream()).getReader();
   let buf = '';
@@ -288,6 +324,11 @@ async function spaceWait(base, session, signal) {
       if (!message.success) {
         const said = String(message.output?.error || message.title || 'The public model refused.');
         const quota = /quota/i.test(said);
+        if (quota) {
+          // the Space states what is really left, so trust it over our estimate
+          const left = /(\d+)\s*s left/i.exec(said);
+          if (left) localStorage.setItem(QK, JSON.stringify({ date: today(), spent: Math.max(0, FREE_CAP() - +left[1]) }));
+        }
         const err = new Error(quota ? 'The free public GPU is out of quota for now.' : said.slice(0, 200));
         err.status = quota ? 429 : 400;
         err.free = true;
@@ -308,7 +349,7 @@ async function callSpace(base, model, prompt, images, plan, signal) {
   const session = Math.random().toString(36).slice(2) + Date.now().toString(36);
   const join = await fetch(base + '/gradio_api/queue/join', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...hfAuth() },
     body: JSON.stringify({
       // image, pose_ref, prompt, seed, randomise, guidance, steps, identity_strength, size, fix hands, lock face
       data: [a, b, prompt.slice(0, 1200), 0, true, 1.0, plan.steps || 8, 85, plan.max, true, true],
@@ -321,7 +362,7 @@ async function callSpace(base, model, prompt, images, plan, signal) {
   });
   if (!join.ok) throw Object.assign(new Error('The public model would not accept the job (' + join.status + ').'), { status: join.status });
   const path = await spaceWait(base, session, signal);
-  const got = await fetch(base + '/gradio_api/file=' + path, { signal });
+  const got = await fetch(base + '/gradio_api/file=' + path, { signal, headers: hfAuth() });
   if (!got.ok) throw new Error('The public model result could not be downloaded.');
   return got.blob();
 }
@@ -444,7 +485,7 @@ const PLANS = [
   { max: 768, q: 0.72, field: 'image', proto: 'json', short: true, nosize: true },
 ];
 // The public Space ignores the shape questions (it has its own handler), so it gets one rung.
-const SPACE_PLANS = [{ max: 1024, q: 0.90, field: 'image', proto: 'space', steps: 8 }];
+const SPACE_PLANS = [{ max: 768, q: 0.88, field: 'image', proto: 'space', steps: 6 }];
 // Default relays may have one model out of action; a 400/404 walks this list.
 const MODEL_CHAIN = ['nano-banana-2.1', 'nano-banana', 'gemini-2.5-flash-image'];
 const TIMEOUT_MS = 150000;
@@ -466,9 +507,20 @@ const HINTS = {
   format: 'Every size and shape was refused: try the Line art tab, or pick another provider in Settings.',
 };
 
-async function run() {
+async function run(pay) {
   const it = (data[state.kind] || []).find(x => x.id === state.sel.id);
   if (!it || !state.photo) return;
+  if (pay) state.payOk = true;
+  const free = settings.proto === 'space' && !state.payOk;
+  // Free mode never spends money on its own: if the allowance cannot cover the job, stop.
+  if (free) {
+    const need = costOf(SPACE_PLANS[0]);
+    const left = FREE_CAP() - quota().spent;
+    if (left < need) {
+      state.payOk = false;
+      return stopFree(left, need);
+    }
+  }
   state.busy = true; updateRun();
   const failures = [];
   let last = null;
@@ -479,16 +531,13 @@ async function run() {
       return r.blob();
     });
     const prompt = buildPrompt(it, state.sel.ai);
-    if (settings.proto === 'space') status('Sending to the free public model…');
-    // Free first when chosen, then the keyed default if the free GPU is spent or down.
+    // Free runs stay free: a refusal stops and asks. Only the "Use paid key" button builds paid jobs.
     const jobs = [];
-    const keyed = BUILTIN_KEY && settings.key;
-    if (settings.proto === 'space') {
+    if (free) {
       jobs.push({ model: settings.model, plan: SPACE_PLANS[0], base: settings.base, proto: 'space' });
-      if (keyed) {
-        for (const model of MODEL_CHAIN) {
-          for (const plan of PLANS) jobs.push({ model, plan, base: PRESETS.nanogpt.base, proto: plan.proto || 'edits' });
-        }
+    } else if (settings.proto === 'space') {
+      for (const model of MODEL_CHAIN) {
+        for (const plan of PLANS) jobs.push({ model, plan, base: PRESETS.nanogpt.base, proto: plan.proto || 'edits' });
       }
     } else {
       const models = settings.prov === 'nanogpt' && !MODEL_CHAIN.includes(settings.model)
@@ -514,10 +563,12 @@ async function run() {
         const pose = await normalise(poseRaw, plan.max, plan.q);
         const calls = { space: callSpace, edits: callEdits, json: callJSON, gemini: callGemini };
         const result = await calls[proto](base, model, prompt, [photo, pose], plan, abort.signal);
+        if (free) spent(costOf(plan));
         showResult(result);
+        state.payOk = false;
         status(free
-          ? 'Done — free public model, no key spent.'
-          : `Done — PAID KEY used (${model}, ${plan.max}px)${settings.proto === 'space' ? ' because the free model could not' : ''}.`, 'ok');
+          ? 'Done — free public model, no key spent. ' + quota().spent + ' s of today used.'
+          : `Done — PAID KEY used (${model}, ${plan.max}px). Nothing came off the free allowance.`, 'ok');
         return;
       } catch (error) {
         last = error;
@@ -526,13 +577,14 @@ async function run() {
           ? `no answer in ${TIMEOUT_MS / 1000}s`
           : (error.message || String(error)).split('\n')[0];
         failures.push(`${model}@${plan.max}px/${proto}: ${reason}`);
-        if (free) { keyedFailed = reason; continue; }          // free is always worth trying past
+        if (free) { keyedFailed = reason; if (kind !== 'network' && kind !== 'quota') spent(costOf(plan)); break; }   // one free attempt, then ask
         if (kind === 'auth' || kind === 'credit' || kind === 'quota') return finish(error);
         if (kind === 'network' && ++netDown > 1) break;        // sizes will not fix a dead connection
       } finally {
         clearTimeout(timer);
       }
     }
+    if (free) return stopFree(FREE_CAP() - quota().spent, costOf(SPACE_PLANS[0]), failures.slice(-1)[0] || keyedFailed);
     finish(last);
   } catch (error) {
     failures.push((error.message || String(error)).split('\n')[0]);
@@ -556,6 +608,19 @@ ${keyedFailed || 'Add a key in Settings.'}`, 'err');
       'err'
     );
   }
+}
+
+function stopFree(left, need, why) {
+  state.busy = false; state.payOk = false; updateRun(); drawQuota();
+  const said = why ? `
+${why}` : '';
+  status(
+    `Stopped — free GPU allowance is short: about ${Math.max(0, Math.round(left))} s left, this run needs ${need} s.` +
+    said +
+    `
+Free quota returns tomorrow. Nothing has been charged. Use the button below to spend your nano-gpt key for this one image.`,
+    'err');
+  $('#pay').hidden = false;
 }
 
 function showResult(blob) {
@@ -599,13 +664,15 @@ function wire() {
   });
   $('#search').oninput = e => { state.q = e.target.value; state.shown = 48; renderGrid(); };
   $('#more').onclick = () => { state.shown += 48; renderGrid(); };
-  $('#run').onclick = run;
-  $('#again').onclick = run;
+  $('#run').onclick = () => { $('#pay').hidden = true; state.payOk = false; run(); };
+  $('#pay').onclick = () => { $('#pay').hidden = true; run(true); };
+  $('#again').onclick = () => { $('#pay').hidden = true; state.payOk = false; run(); };
   $('#slide').oninput = e => { $('#resB').style.clipPath = `inset(0 ${100 - e.target.value}% 0 0)`; };
 
   $('#settingsBtn').onclick = () => {
     $('#prov').value = settings.prov;
     $('#key').value = settings.key;
+    $('#hft').value = settings.hft || '';
     syncProvUI();
     $('#testOut').hidden = true;
     $('#settings').showModal();
@@ -619,9 +686,12 @@ function wire() {
   $('#settings').addEventListener('close', () => {
     if ($('#settings').returnValue !== 'save') return;
     settings.key = $('#key').value.trim();
+    settings.hft = $('#hft').value.trim();
     if (settings.prov === 'custom') { settings.base = $('#base').value.trim(); settings.proto = $('#proto').value; }
     if (settings.prov !== 'free') settings.model = $('#model').value.trim();
     saveSettings();
+    state.payOk = false; $('#pay').hidden = true;
+    drawQuota();
   });
   $('#test').onclick = async () => {
     const out = $('#testOut');
@@ -633,7 +703,10 @@ function wire() {
     try {
       if (proto === 'space') {
         const there = await fetch(base + '/gradio_api/info');
-        out.textContent = there.ok ? 'Free public model reachable — no key needed.' : `HTTP ${there.status} — the public model is down, use a key.`;
+        const left = Math.max(0, Math.round(FREE_CAP() - quota().spent));
+        out.textContent = there.ok
+          ? `Free public model reachable. Allowance today: ${left} s left${settings.hft ? ' (token applied)' : ' (no token — 2 min/day)'}.`
+          : `HTTP ${there.status} — the public model is down.`;
         out.className = 'status ' + (there.ok ? 'ok' : 'err');
         return;
       }
@@ -652,6 +725,7 @@ function wire() {
 }
 
 loadSettings();
+drawQuota();
 wire();
 state.outfitSelect = $('#outfit').value;
 $('#outfit').onchange = () => { state.outfitSelect = $('#outfit').value; };

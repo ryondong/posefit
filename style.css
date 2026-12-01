@@ -69,3 +69,7 @@ dialog{border:1px solid var(--line);border-radius:var(--r);background:var(--card
   padding:16px;width:min(520px,94vw);max-height:88vh}
 dialog::backdrop{background:rgba(0,0,0,.6)}
 dialog h2{margin:0 0 6px;font-size:16px}
+
+.quota { margin: 10px 0 6px; font-size: 12px; line-height: 1.45; color: var(--dim, #9aa4b2); }
+.quota.out { color: #f0a05a; }
+#pay { width: 100%; margin-top: 8px; }

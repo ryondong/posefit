@@ -12,7 +12,11 @@ using an image-editing model the user supplies.
   the person photo and the pose reference as two inputs (Gradio queue over SSE, CORS-open, ~20 s,
   no account). Keys are optional: nano-gpt (`nano-banana-2.1`, the build key is baked in), OpenAI,
   Gemini and a custom relay are in Settings. If the free GPU is out of quota or down, the run
-  continues on the keyed model and says so.
+  never spends money on its own: when the free allowance cannot cover the run it stops, says how
+  much is left, and offers a "Use paid key for this image" button.
+- Free budget: 2 min of GPU per day without an account, 5 min with a free Hugging Face token
+  (`hf_…` in Settings — free account, zero cost). A run costs 64 s at 768 px / 6 steps; the counter
+  is local, per calendar day, and adopts the Space's own figure when it states one.
 - The prompt leads with the camera: the chosen angle is spelled out (square-on, 45°, profile,
   above, below), and the guide image — not the phone photo — owns pose, camera and crop. Waist-up
   references stay waist-up instead of growing invented legs.

@@ -9,7 +9,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<link rel="stylesheet" href="style.css?v13">
+<link rel="stylesheet" href="style.css?v17">
 </head>
 <body>
 <header>
@@ -70,7 +70,9 @@
   </section>
 
   <section id="runWrap">
+    <p id="quota" class="quota"></p>
     <button id="run" class="primary big" disabled>Align photo to pose</button>
+    <button id="pay" hidden>Use paid key for this image</button>
     <p id="status" class="status" hidden></p>
   </section>
 
@@ -106,7 +108,8 @@
         <option value="custom">Custom relay (OpenAI-compatible)</option>
       </select>
     </label>
-    <label class="field"><span>API key (not needed for the free model)</span><input id="key" type="password" autocomplete="off" spellcheck="false"></label>
+    <label class="field"><span>Hugging Face token — free account, raises the free allowance 2 min → 5 min/day</span><input id="hft" type="password" autocomplete="off" spellcheck="false" placeholder="hf_…"></label>
+    <label class="field"><span>API key — only charged when you press the paid button</span><input id="key" type="password" autocomplete="off" spellcheck="false"></label>
     <label class="field" id="baseWrap"><span>Base URL</span><input id="base" type="url" autocomplete="off" spellcheck="false"></label>
     <label class="field"><span>Model</span><input id="model" autocomplete="off" spellcheck="false"></label>
     <label class="field" id="protoWrap"><span>Wire protocol</span>
@@ -125,6 +128,6 @@
   </form>
 </dialog>
 
-<script src="app.js?v13" type="module"></script>
+<script src="app.js?v17" type="module"></script>
 </body>
 </html>

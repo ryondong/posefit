@@ -14,8 +14,11 @@ using an image-editing model the user supplies.
   Gemini and a custom relay are in Settings. If the free GPU is out of quota or down, the run
   never spends money on its own: when the free allowance cannot cover the run it stops, says how
   much is left, and offers a "Use paid key for this image" button.
+- Framing: the pose guide is letterboxed to the source photo's shape with 18% margin before sending,
+  and the prompt makes the source's distance the binding one, so the result keeps the photo's zoom
+  instead of copying the guide's tight crop.
 - Free budget: 2 min of GPU per day without an account, 5 min with a free Hugging Face token
-  (`hf_…` in Settings — free account, zero cost). A run costs 64 s at 768 px / 6 steps; the counter
+  (`hf_…` in Settings — free account, zero cost). The Space reserves a flat 114 s per job; the counter
   is local, per calendar day, and adopts the Space's own figure when it states one.
 - The prompt leads with the camera: the chosen angle is spelled out (square-on, 45°, profile,
   above, below), and the guide image — not the phone photo — owns pose, camera and crop. Waist-up

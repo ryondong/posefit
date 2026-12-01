@@ -77,7 +77,7 @@ function spent(seconds) {
   localStorage.setItem(QK, JSON.stringify(q));
   drawQuota();
 }
-const costOf = plan => Math.round(114 * (plan.max / 1024) * ((plan.steps || 8) / 8) * 10) / 10;
+const costOf = plan => Math.max(114, Math.round(114 * (plan.max / 1024) * ((plan.steps || 8) / 8) * 10) / 10);
 function drawQuota() {
   const q = quota();
   const left = Math.max(0, FREE_CAP() - q.spent);
@@ -255,7 +255,7 @@ function buildPrompt(it, ai) {
     state.outfitSelect === 'free'
       ? 'Dress the subject in a plain, close-fitting outfit that keeps the pose readable.'
       : 'Keep the outfit in image 1 exactly as it is.',
-    'Crop exactly like image 2 — same distance, same amount of the body, head the same size in frame.',
+    'ZOOM: keep image 1\'s distance and edges. The head, both hands and both shoulders stay inside the frame — do not zoom in, do not crop a corner. Leave clear empty space above the head and beyond both hands.',
     waist
       ? 'Image 2 stops at the waist: stop there too, do not add legs.'
       : 'Image 2 is head to toe: the whole body fits, nothing cropped, sharp, one clean photo.',
@@ -289,6 +289,35 @@ function b64(blob) {
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 const hfAuth = () => (settings.hft ? { Authorization: 'Bearer ' + settings.hft } : {});
+
+// The catalogue guides are cropped tight around the model, and the edit model copies that
+// tightness. Letterboxing the guide to the source's shape, with margin, pulls the camera back
+// to the source's zoom.
+function padGuide(blob, ref, margin = 0.18) {
+  return new Promise(async resolve => {
+    const refImg = new Image();
+    refImg.src = URL.createObjectURL(ref);
+    await refImg.decode().catch(() => {});
+    const aspect = refImg.width && refImg.height ? refImg.width / refImg.height : 0.7;
+    const img = new Image();
+    img.onload = () => {
+      const inner = 1 - margin * 2;
+      let w = img.width, h = img.height;
+      if (w / h > aspect) h = w / aspect; else w = h * aspect;
+      const scale = Math.min(img.width / w, img.height / h) * inner;
+      const cw = Math.round(w * scale) / inner, ch = Math.round(h * scale) / inner;
+      const c = document.createElement('canvas');
+      c.width = Math.round(cw); c.height = Math.round(ch);
+      const g = c.getContext('2d');
+      g.fillStyle = '#1b1b1b'; g.fillRect(0, 0, c.width, c.height);
+      const dw = img.width * scale, dh = img.height * scale;
+      g.drawImage(img, (c.width - dw) / 2, (c.height - dh) / 2, dw, dh);
+      c.toBlob(b => resolve(b || blob), 'image/jpeg', 0.9);
+    };
+    img.onerror = () => resolve(blob);
+    img.src = URL.createObjectURL(blob);
+  });
+}
 
 async function spaceUpload(base, blob) {
   const body = new FormData();
@@ -560,7 +589,8 @@ async function run(pay) {
       const timer = setTimeout(() => abort.abort(), TIMEOUT_MS);
       try {
         const photo = await normalise(state.photo.blob, plan.max, plan.q);
-        const pose = await normalise(poseRaw, plan.max, plan.q);
+        const pose0 = await normalise(poseRaw, plan.max, plan.q);
+        const pose = await padGuide(pose0, photo);
         const calls = { space: callSpace, edits: callEdits, json: callJSON, gemini: callGemini };
         const result = await calls[proto](base, model, prompt, [photo, pose], plan, abort.signal);
         if (free) spent(costOf(plan));
@@ -731,3 +761,5 @@ state.outfitSelect = $('#outfit').value;
 $('#outfit').onchange = () => { state.outfitSelect = $('#outfit').value; };
 loadCatalogue().catch(e => status('Could not load the pose catalogue: ' + e.message, 'err'));
 if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }));
+
+window.__pf = { padGuide };

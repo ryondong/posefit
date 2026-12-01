@@ -8,8 +8,11 @@ using an image-editing model the user supplies.
   `assets/poses.json` and `assets/depths.json` by `tools/build-data.py` (288 poses each, 5 angles each).
   Images stay on the catalogue's host and are fetched through `images.weserv.nl`, which adds the
   CORS headers the host lacks and caps the size sent to the model.
-- Model: BYOK, key kept in `localStorage`. Defaults to nano-gpt (`nano-banana-2.1`) with the build key
-  baked into `app.js`; OpenAI, Gemini and a custom OpenAI-compatible relay are selectable in Settings.
+- Model: works with **no key** by default — the request goes to a public Hugging Face Space that takes
+  the person photo and the pose reference as two inputs (Gradio queue over SSE, CORS-open, ~20 s,
+  no account). Keys are optional: nano-gpt (`nano-banana-2.1`, the build key is baked in), OpenAI,
+  Gemini and a custom relay are in Settings. If the free GPU is out of quota or down, the run
+  continues on the keyed model and says so.
 - The prompt leads with the camera: the chosen angle is spelled out (square-on, 45°, profile,
   above, below), and the guide image — not the phone photo — owns pose, camera and crop. Waist-up
   references stay waist-up instead of growing invented legs.

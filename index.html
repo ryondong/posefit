@@ -9,7 +9,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<link rel="stylesheet" href="style.css?v9">
+<link rel="stylesheet" href="style.css?v10">
 </head>
 <body>
 <header>
@@ -95,16 +95,18 @@
 <dialog id="settings">
   <form method="dialog">
     <h2>Image model</h2>
-    <p class="dim small">The key stays in this browser and is sent only to the provider you choose.</p>
+    <p class="dim small">The free public model needs no key — your photo is queued on a shared GPU. A key
+      keeps output identical and skips the queue. Keys stay in this browser, sent only to that provider.</p>
     <label class="field"><span>Provider</span>
       <select id="prov">
-        <option value="nanogpt">nano-gpt (default)</option>
+        <option value="free">Free public model (no key)</option>
+        <option value="nanogpt">nano-gpt</option>
         <option value="openai">OpenAI</option>
         <option value="gemini">Google Gemini</option>
         <option value="custom">Custom relay (OpenAI-compatible)</option>
       </select>
     </label>
-    <label class="field"><span>API key</span><input id="key" type="password" autocomplete="off" spellcheck="false"></label>
+    <label class="field"><span>API key (not needed for the free model)</span><input id="key" type="password" autocomplete="off" spellcheck="false"></label>
     <label class="field" id="baseWrap"><span>Base URL</span><input id="base" type="url" autocomplete="off" spellcheck="false"></label>
     <label class="field"><span>Model</span><input id="model" autocomplete="off" spellcheck="false"></label>
     <label class="field" id="protoWrap"><span>Wire protocol</span>
@@ -112,6 +114,7 @@
         <option value="edits">multipart image edits</option>
         <option value="json">JSON + data URLs</option>
         <option value="gemini">Gemini generateContent</option>
+        <option value="space">Hugging Face Space queue</option>
       </select>
     </label>
     <div class="row wrap">
@@ -122,6 +125,6 @@
   </form>
 </dialog>
 
-<script src="app.js?v9" type="module"></script>
+<script src="app.js?v10" type="module"></script>
 </body>
 </html>

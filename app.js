@@ -6,6 +6,7 @@ const LS = 'posefit.settings.v1';
 const $ = s => document.querySelector(s);
 
 const PRESETS = {
+  free: { base: 'https://kulkas2pintu-qwen-edit-image.hf.space', model: 'pose_still', proto: 'space', lock: true },
   nanogpt: { base: 'https://nano-gpt.com/api/v1', model: 'nano-banana-2.1', proto: 'edits', lock: false },
   openai: { base: 'https://api.openai.com/v1', model: 'gpt-image-1', proto: 'edits', lock: true },
   gemini: { base: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash-image', proto: 'gemini', lock: true },
@@ -33,11 +34,11 @@ function loadSettings() {
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem(LS) || '{}'); } catch { saved = {}; }
   settings = {
-    prov: saved.prov || 'nanogpt',
-    key: saved.key || BUILTIN_KEY,
-    base: saved.base || PRESETS[saved.prov || 'nanogpt'].base,
-    model: saved.model || PRESETS[saved.prov || 'nanogpt'].model,
-    proto: saved.proto || PRESETS[saved.prov || 'nanogpt'].proto,
+    prov: saved.prov || 'free',
+    key: saved.key ?? BUILTIN_KEY,
+    base: saved.base || PRESETS[saved.prov || 'free'].base,
+    model: saved.model || PRESETS[saved.prov || 'free'].model,
+    proto: saved.proto || PRESETS[saved.prov || 'free'].proto,
   };
 }
 function saveSettings() { localStorage.setItem(LS, JSON.stringify(settings)); }
@@ -244,6 +245,82 @@ function b64(blob) {
   });
 }
 
+// ---------- keyless: public Hugging Face Space (Gradio queue over SSE) ----------
+// The Space takes the person photo and the pose reference as two separate inputs and
+// returns one image; no key, no account. Public GPUs are shared, so this path is queued
+// and quota-limited — it is the default, and any key in Settings outranks it.
+const SPACE_RUN = '/3'.length ? 1 : 1;   // dependency index of the pose_still handler
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function spaceUpload(base, blob) {
+  const body = new FormData();
+  body.append('files', blob, 'ref.jpg');
+  const reply = await fetch(base + '/gradio_api/upload', { method: 'POST', body });
+  if (!reply.ok) throw Object.assign(new Error('Upload to the public model failed (' + reply.status + ').'), { status: reply.status });
+  const [path] = await reply.json();
+  return { path, url: null, orig_name: 'ref.jpg', mime_type: 'image/jpeg', size: blob.size, meta: { _type: 'gradio.FileData' } };
+}
+
+// Streams the queue until the run settles; returns the output file path.
+async function spaceWait(base, session, signal) {
+  const reply = await fetch(base + '/gradio_api/queue/data?session_hash=' + session, { signal });
+  if (!reply.ok || !reply.body) throw new Error('Lost the connection to the public model (' + reply.status + ').');
+  const reader = reply.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += value;
+    const lines = buf.split('\n');
+    buf = lines.pop() || '';
+    for (const line of lines) {
+      if (!line.startsWith('data:')) continue;
+      const message = JSON.parse(line.slice(5));
+      if (message.msg === 'estimation' && message.rank > 3) {
+        status(`Queued behind ${message.rank} on the free model — a key in Settings skips this.`);
+      }
+      if (message.msg !== 'process_completed') continue;
+      if (!message.success) {
+        const said = String(message.output?.error || message.title || 'The public model refused.');
+        const quota = /quota/i.test(said);
+        const err = new Error(quota ? 'The free public GPU is out of quota for now.' : said.slice(0, 200));
+        err.status = quota ? 429 : 400;
+        err.free = true;
+        throw err;
+      }
+      const file = message.output?.data?.[0];
+      if (!file) throw new Error('The public model returned no image.');
+      reader.cancel().catch(() => {});
+      return file.path;
+    }
+  }
+  throw new Error('The public model closed the connection.');
+}
+
+async function callSpace(base, model, prompt, images, plan, signal) {
+  const [person, pose] = images;
+  const [a, b] = await Promise.all([spaceUpload(base, person), spaceUpload(base, pose)]);
+  const session = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  const join = await fetch(base + '/gradio_api/queue/join', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      // image, pose_ref, prompt, seed, randomise, guidance, steps, identity_strength, size, fix hands, lock face
+      data: [a, b, prompt.slice(0, 1200), 0, true, 1.0, plan.steps || 8, 85, plan.max, true, true],
+      fn_index: Number(model === 'pose_still' ? 1 : 0),
+      session_hash: session,
+      trigger_id: null,
+      event_data: null,
+    }),
+    signal,
+  });
+  if (!join.ok) throw Object.assign(new Error('The public model would not accept the job (' + join.status + ').'), { status: join.status });
+  const path = await spaceWait(base, session, signal);
+  const got = await fetch(base + '/gradio_api/file=' + path, { signal });
+  if (!got.ok) throw new Error('The public model result could not be downloaded.');
+  return got.blob();
+}
+
 async function callEdits(base, model, prompt, images, plan, signal) {
   const form = new FormData();
   form.set('model', model);
@@ -353,6 +430,8 @@ const PLANS = [
   { max: 900, q: 0.76, field: 'image', proto: null, short: true, nosize: true },
   { max: 768, q: 0.72, field: 'image', proto: 'json', short: true, nosize: true },
 ];
+// The public Space ignores the shape questions (it has its own handler), so it gets one rung.
+const SPACE_PLANS = [{ max: 1024, q: 0.90, field: 'image', proto: 'space', steps: 8 }];
 // Default relays may have one model out of action; a 400/404 walks this list.
 const MODEL_CHAIN = ['nano-banana-2.1', 'nano-banana', 'gemini-2.5-flash-image'];
 const TIMEOUT_MS = 150000;
@@ -361,6 +440,7 @@ const classOf = error => {
   const status = error && error.status;
   if (!status) return 'network';
   if (status === 401 || status === 403) return 'auth';
+  if (error && error.free) return 'quota';
   if (status === 429) return 'credit';
   return 'format';       // 400, 404, 413, 415, 422, 5xx
 };
@@ -368,6 +448,7 @@ const classOf = error => {
 const HINTS = {
   auth: 'The key or its permission is the problem — Settings → Test.',
   credit: 'Out of credit or rate limited — top up or wait a minute.',
+  quota: 'The free public GPU is spent for this address (about a day). Add any key in Settings, or retry later.',
   network: 'Nothing reached the provider — check the connection, then retry.',
   format: 'Every size and shape was refused: try the Line art tab, or pick another provider in Settings.',
 };
@@ -385,43 +466,57 @@ async function run() {
       return r.blob();
     });
     const prompt = buildPrompt(it, state.sel.ai);
-    const models = settings.prov === 'nanogpt' && !MODEL_CHAIN.includes(settings.model)
-      ? [settings.model, ...MODEL_CHAIN]
-      : settings.prov === 'nanogpt'
-        ? [settings.model, ...MODEL_CHAIN.filter(m => m !== settings.model)]
-        : [settings.model];
+    if (settings.proto === 'space') status('Sending to the free public model…');
+    // Free first when chosen, then the keyed default if the free GPU is spent or down.
+    const jobs = [];
+    const keyed = BUILTIN_KEY && settings.key;
+    if (settings.proto === 'space') {
+      jobs.push({ model: settings.model, plan: SPACE_PLANS[0], base: settings.base, proto: 'space' });
+      if (keyed) {
+        for (const model of MODEL_CHAIN) {
+          for (const plan of PLANS) jobs.push({ model, plan, base: PRESETS.nanogpt.base, proto: plan.proto || 'edits' });
+        }
+      }
+    } else {
+      const models = settings.prov === 'nanogpt' && !MODEL_CHAIN.includes(settings.model)
+        ? [settings.model, ...MODEL_CHAIN]
+        : settings.prov === 'nanogpt'
+          ? [settings.model, ...MODEL_CHAIN.filter(m => m !== settings.model)]
+          : [settings.model];
+      for (const model of models) for (const plan of PLANS) jobs.push({ model, plan, base: settings.base, proto: plan.proto || settings.proto });
+    }
 
     let netDown = 0;
-    outer:
-    for (const model of models) {
-      for (const plan of PLANS) {
-        const proto = settings.proto === 'gemini' ? 'gemini' : plan.proto || settings.proto;
-        if (plan.proto && plan.proto === settings.proto) continue;   // same shape, rung below covers it
-        status(`Aligning the photo to ${it.no} · ${angLabel(it.angles[state.sel.ai])} — ${model} at ${plan.max}px (try ${failures.length + 1})`);
-        const abort = new AbortController();
-        const timer = setTimeout(() => abort.abort(), TIMEOUT_MS);
-        try {
-          const photo = await normalise(state.photo.blob, plan.max, plan.q);
-          const pose = await normalise(poseRaw, plan.max, plan.q);
-          const calls = { edits: callEdits, json: callJSON, gemini: callGemini };
-          const result = await calls[proto](settings.base, model, prompt, [photo, pose], plan, abort.signal);
-          showResult(result);
-          status(proto === settings.proto && model === settings.model
-            ? 'Done.'
-            : `Done — fell back to ${model} (${proto}, ${plan.max}px).`, 'ok');
-          return;
-        } catch (error) {
-          last = error;
-          const kind = classOf(error);
-          const reason = kind === 'network' && error.name === 'AbortError'
-            ? `no answer in ${TIMEOUT_MS / 1000}s`
-            : (error.message || String(error)).split('\n')[0];
-          failures.push(`${model}@${plan.max}px/${proto}: ${reason}`);
-          if (kind === 'auth' || kind === 'credit') return finish(error);
-          if (kind === 'network' && ++netDown > 1) break outer;   // sizes will not fix a dead connection
-        } finally {
-          clearTimeout(timer);
-        }
+    let keyedFailed = '';
+    for (const { model, plan, base, proto } of jobs) {
+      // a rung that only repeats the configured shape is covered by the rung below
+      if (plan.proto && plan.proto === settings.proto && settings.proto !== 'space') continue;
+      const free = proto === 'space';
+      status(`${free ? 'Free model · queued' : 'Aligning'} — ${it.no} · ${angLabel(it.angles[state.sel.ai])} · ${model} ${plan.max}px (try ${failures.length + 1})`);
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), TIMEOUT_MS);
+      try {
+        const photo = await normalise(state.photo.blob, plan.max, plan.q);
+        const pose = await normalise(poseRaw, plan.max, plan.q);
+        const calls = { space: callSpace, edits: callEdits, json: callJSON, gemini: callGemini };
+        const result = await calls[proto](base, model, prompt, [photo, pose], plan, abort.signal);
+        showResult(result);
+        status(proto === settings.proto && model === settings.model
+          ? 'Done.'
+          : `Done — finished on ${model} (${proto}, ${plan.max}px) after the free model could not.`, 'ok');
+        return;
+      } catch (error) {
+        last = error;
+        const kind = classOf(error);
+        const reason = kind === 'network' && error.name === 'AbortError'
+          ? `no answer in ${TIMEOUT_MS / 1000}s`
+          : (error.message || String(error)).split('\n')[0];
+        failures.push(`${model}@${plan.max}px/${proto}: ${reason}`);
+        if (free) { keyedFailed = reason; continue; }          // free is always worth trying past
+        if (kind === 'auth' || kind === 'credit' || kind === 'quota') return finish(error);
+        if (kind === 'network' && ++netDown > 1) break;        // sizes will not fix a dead connection
+      } finally {
+        clearTimeout(timer);
       }
     }
     finish(last);
@@ -434,6 +529,11 @@ async function run() {
 
   function finish(error) {
     const kind = classOf(error || {});
+    if (settings.proto === 'space' && !BUILTIN_KEY) {
+      return status(`The free public GPU is spent or down, and this build has no key to fall back on.` +
+        `
+${keyedFailed || 'Add a key in Settings.'}`, 'err');
+    }
     const detail = (error?.message || 'No attempt succeeded.').split('\n').slice(-1)[0];
     status(
       `${failures.length} attempt(s) refused. ${HINTS[kind]}` +
@@ -506,7 +606,7 @@ function wire() {
     if ($('#settings').returnValue !== 'save') return;
     settings.key = $('#key').value.trim();
     if (settings.prov === 'custom') { settings.base = $('#base').value.trim(); settings.proto = $('#proto').value; }
-    settings.model = $('#model').value.trim();
+    if (settings.prov !== 'free') settings.model = $('#model').value.trim();
     saveSettings();
   });
   $('#test').onclick = async () => {
@@ -517,6 +617,12 @@ function wire() {
     const base = $('#base').value.trim() || PRESETS[$('#prov').value].base;
     const proto = $('#proto').value;
     try {
+      if (proto === 'space') {
+        const there = await fetch(base + '/gradio_api/info');
+        out.textContent = there.ok ? 'Free public model reachable — no key needed.' : `HTTP ${there.status} — the public model is down, use a key.`;
+        out.className = 'status ' + (there.ok ? 'ok' : 'err');
+        return;
+      }
       if (!key) throw new Error('No key entered.');
       const url = apiBase(base, proto) + (proto === 'gemini' ? '/models/' + encodeURIComponent($('#model').value) : '/models');
       const reply = await fetch(url, { headers: proto === 'gemini' ? { 'x-goog-api-key': key } : { Authorization: 'Bearer ' + key } });
